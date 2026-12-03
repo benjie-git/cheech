@@ -10,6 +10,7 @@
 
 #include <iostream>
 #include <sstream>
+#include <cstdlib>
 //#include <sigc++/object.h>
 #include <sigc++/bind.h>
 #include <sigc++/bind_return.h>
@@ -23,6 +24,8 @@
 
 #define HEARTBEAT_TIME 10 // seconds
 #define HEARTBEAT_FAILURE 6 // how many failures in a row until we drop them
+#define MAX_PENDING_CMDS 256
+#define MAX_BOTS_PER_SESSION 6
 
 
 AjaxServerConn::AjaxServerConn(GameClient *client,
@@ -31,7 +34,8 @@ AjaxServerConn::AjaxServerConn(GameClient *client,
 	 _wait_conn(NULL),
 	 _id(id),
 	 _timeout_counter(0),
-	 _disconnecting(false)
+	 _disconnecting(false),
+	 _disconnect_scheduled(false)
 {
 }
 
@@ -48,8 +52,34 @@ void AjaxServerConn::init(AjaxServer *server, unsigned int id,
 
 void AjaxServerConn::send_cmd(Glib::ustring message)
 {
+	if ((_disconnecting || _disconnect_scheduled) && message != "exit")
+		return;
+
+	if (_pending_cmds.size() >= MAX_PENDING_CMDS)
+	{
+		schedule_overflow_disconnect();
+		return;
+	}
+
 	_pending_cmds.push(message);
 	ajax_push_one_msg_to_client();
+}
+
+
+void AjaxServerConn::schedule_overflow_disconnect()
+{
+	// Do not keep growing without bound.  Schedule the disconnect rather than
+	// calling disconnect() synchronously from inside send_cmd().
+	while (!_pending_cmds.empty())
+		_pending_cmds.pop();
+
+	if (_disconnecting || _disconnect_scheduled)
+		return;
+
+	_disconnect_scheduled = true;
+	Glib::signal_timeout().connect(
+		sigc::bind_return(sigc::mem_fun(*this,
+			&AjaxServerConn::disconnect), false), 0);
 }
 
 
@@ -77,8 +107,10 @@ void AjaxServerConn::ajax_push_one_msg_to_client()
 {
 	if (_pending_cmds.size() && _wait_conn)
 	{
-		*(_wait_conn) << _pending_cmds.front();
-		_pending_cmds.pop();
+		if (_wait_conn->write(_pending_cmds.front()) ==
+			Net::Conn::writeOk)
+			_pending_cmds.pop();
+
 		close_conn();
 	}
 }
@@ -128,6 +160,7 @@ void AjaxServerConn::disconnect()
 	// Tell Ajax that we're done, close GameClient
 	_timeout.disconnect();
 	_disconnect.disconnect();
+	_join.disconnect();
 
 	send_cmd("exit");
 	ajax_push_one_msg_to_client();
@@ -160,6 +193,7 @@ void AjaxServerConn::on_disconnect()
 
 	_timeout.disconnect();
 	_disconnect.disconnect();
+	_join.disconnect();
 
 	ajax_removebots();
 }
@@ -174,6 +208,9 @@ void AjaxServerConn::on_message(Glib::ustring message)
 
 void AjaxServerConn::on_cmd_game_resync()
 {
+	if (!_game_client || !_game_client->get_board())
+		return;
+
 	// send the game info
 	send_cmd("info " +
 		util::to_str(_game_client->get_board()->get_num_players()) + " " +
@@ -187,12 +224,16 @@ void AjaxServerConn::on_cmd_game_resync()
 
 void AjaxServerConn::send_board()
 {
+	if (!_game_client || !_game_client->get_board())
+		return;
+
 	// send the _game_client->get_board()'s holes
 	// use a stringstream (9=no hole)
 	std::ostringstream arg_stream(std::ostringstream::out);
+	GameBoard *board = _game_client->get_board();
 	for (unsigned int i = 0; i < GameBoard::SIZE; i++)
 	{
-		GameHole* hole = (*_game_client->get_board())[i];
+		GameHole* hole = (*board)[i];
 		unsigned int posn;
 
 		if (hole)
@@ -321,6 +362,15 @@ void AjaxServerConn::on_cmd_game_make_move(MoveList *move)
 
 void AjaxServerConn::handle_ajax_message(Glib::ustring message, Net::Conn *conn)
 {
+	// Once disconnect() has nulled _game_client, ignore any further requests
+	// for this session until the deferred sweep removes it.
+	if (_disconnecting || _disconnect_scheduled)
+	{
+		Glib::signal_timeout().connect(sigc::bind_return(sigc::mem_fun(
+			*conn, &Net::Conn::close), false), 100);
+		return;
+	}
+
 	Glib::ustring command;
 	Glib::ustring arguments;
 
@@ -387,6 +437,28 @@ void AjaxServerConn::handle_ajax_message(Glib::ustring message, Net::Conn *conn)
 
 void AjaxServerConn::ajax_init(Glib::ustring arguments)
 {
+	// A session may only initialise once; a second init would overwrite and
+	// leak the first GameClient.
+	if (_game_client)
+		return;
+
+	if (arguments.size() < 5)
+		arguments = "1 1 Nameless";
+
+	unsigned int color = 0;
+	unsigned int spectator_flag = 0;
+	if (arguments[1] != ' ' || arguments[3] != ' '
+		|| !util::from_str(arguments.substr(0, 1), color) || color > 8
+		|| !util::from_str(arguments.substr(2, 1), spectator_flag)
+		|| spectator_flag > 1)
+	{
+		schedule_overflow_disconnect();
+		return;
+	}
+
+	bool spectator = (spectator_flag != 0);
+	Glib::ustring name = arguments.substr(4);
+
 	_game_client = new GameClient();
 
 	_disconnect = _game_client->evt_disconnected.connect(sigc::bind(
@@ -427,49 +499,67 @@ void AjaxServerConn::ajax_init(Glib::ustring arguments)
 		sigc::mem_fun(*this, &AjaxServerConn::ping_client),
 		HEARTBEAT_TIME * 1000);
 
-	if (arguments.size() < 5)
-		arguments = "1 1 Nameless";
-
-	unsigned int color = util::from_str<unsigned int>(arguments.substr(0,1));
-	bool spectator = (bool)util::from_str<unsigned int>(arguments.substr(2,1));
-	Glib::ustring name = arguments.substr(4);
-
 	_game_client->change_name(name);
 	_game_client->change_color(color);
 
-	Glib::signal_timeout().connect(sigc::bind_return(sigc::bind(sigc::bind(sigc::bind(
-		sigc::mem_fun(*_game_client, &GameClient::join_game),
-		spectator), _ajax_server->get_cheechd_port()),
-		_ajax_server->get_cheechd_hostname()), false), 100);
+	// Defer the join so the caller has time to finish handling this request,
+	// but keep the timer cancellable by disconnect().
+	_join = Glib::signal_timeout().connect(
+		sigc::bind(sigc::mem_fun(*this, &AjaxServerConn::ajax_join),
+			_ajax_server->get_cheechd_hostname(),
+			_ajax_server->get_cheechd_port(), spectator), 100);
+}
+
+
+bool AjaxServerConn::ajax_join(Glib::ustring hostname, unsigned int port,
+							   bool spectator)
+{
+	if (_game_client && !_disconnecting)
+		_game_client->join_game(hostname, port, spectator);
+
+	return false;
 }
 
 
 void AjaxServerConn::ajax_leave()
 {
-	_game_client->leave_game();
+	if (_game_client)
+		_game_client->leave_game();
 }
 
 
 void AjaxServerConn::ajax_chat(Glib::ustring arguments)
 {
-	_game_client->chat(arguments);
+	if (_game_client)
+		_game_client->chat(arguments);
 }
 
 
 void AjaxServerConn::ajax_change_name(Glib::ustring arguments)
 {
-	_game_client->change_name(arguments);
+	if (_game_client)
+		_game_client->change_name(arguments);
 }
 
 
 void AjaxServerConn::ajax_change_color(Glib::ustring arguments)
 {
-	_game_client->change_color(util::from_str<unsigned int>(arguments));
+	if (!_game_client)
+		return;
+
+	unsigned int color = 0;
+	if (!util::from_str(arguments, color) || color > 8)
+		return;
+
+	_game_client->change_color(color);
 }
 
 
 void AjaxServerConn::ajax_game_setup(Glib::ustring arguments)
 {
+	if (!_game_client)
+		return;
+
 	std::istringstream argStream(std::string(arguments.c_str()));
 	unsigned int num = 0;
 	unsigned int longs = 0, hops = 0, stops = 0;
@@ -485,7 +575,9 @@ void AjaxServerConn::ajax_game_setup(Glib::ustring arguments)
 
 void AjaxServerConn::ajax_click(Glib::ustring arguments)
 {
-	unsigned int i = util::from_str<unsigned int>(arguments);
+	unsigned int i = 0;
+	if (!util::from_str(arguments, i))
+		return;
 
 	// The index comes straight from an HTTP request; reject anything that is
 	// not an actual hole before it reaches the board.
@@ -541,7 +633,9 @@ void AjaxServerConn::ajax_click(Glib::ustring arguments)
 
 void AjaxServerConn::ajax_dblclick(Glib::ustring arguments)
 {
-	unsigned int i = util::from_str<unsigned int>(arguments);
+	unsigned int i = 0;
+	if (!util::from_str(arguments, i))
+		return;
 
 	GameBoard *board = _game_client ? _game_client->get_board() : NULL;
 	if (!board || i >= GameBoard::SIZE || (*board)[i] == NULL)
@@ -556,7 +650,7 @@ void AjaxServerConn::ajax_dblclick(Glib::ustring arguments)
 
 void AjaxServerConn::ajax_commit(Glib::ustring arguments)
 {
-	if (_move_list.size() > 1)
+	if (_game_client && _move_list.size() > 1)
 		_game_client->make_move(&_move_list);
 	_move_list.clear();
 }
@@ -565,58 +659,29 @@ void AjaxServerConn::ajax_commit(Glib::ustring arguments)
 void AjaxServerConn::ajax_clear(Glib::ustring arguments)
 {
 	_move_list.clear();
-	_game_client->hide_move();
+	if (_game_client)
+		_game_client->hide_move();
 }
 
 
 void AjaxServerConn::ajax_restart()
 {
 	if (_game_client)
-	{
-		if (_game_client->is_spectator())
-		{
-			if (_bots.size() > 0 && _bots[0]->get_game_client())
-				_bots[0]->get_game_client()->restart_game();
-		}
-		else
-		{
-			_game_client->restart_game();
-		}
-	}
+		_game_client->restart_game();
 }
 
 
 void AjaxServerConn::ajax_rotate()
 {
 	if (_game_client)
-	{
-		if (_game_client->is_spectator())
-		{
-			if (_bots.size() > 0 && _bots[0]->get_game_client())
-				_bots[0]->get_game_client()->rotate_players();
-		}
-		else
-		{
-			_game_client->rotate_players();
-		}
-	}
+		_game_client->rotate_players();
 }
 
 
 void AjaxServerConn::ajax_shuffle()
 {
 	if (_game_client)
-	{
-		if (_game_client->is_spectator())
-		{
-			if (_bots.size() > 0 && _bots[0]->get_game_client())
-				_bots[0]->get_game_client()->shuffle_players();
-		}
-		else
-		{
-			_game_client->shuffle_players();
-		}
-	}
+		_game_client->shuffle_players();
 }
 
 
@@ -636,8 +701,9 @@ static unsigned int parse_player_list(const Glib::ustring &list)
 		util::trim(token);
 		if (!token.empty())
 		{
-			int player = atoi(token.c_str());
-			if (player >= 1 && player <= 32)
+			char *end = NULL;
+			long player = strtol(token.c_str(), &end, 10);
+			if (end && *end == '\0' && player >= 1 && player <= 32)
 				mask |= (1u << (player - 1));
 		}
 
@@ -652,6 +718,14 @@ static unsigned int parse_player_list(const Glib::ustring &list)
 
 void AjaxServerConn::ajax_addbot(Glib::ustring arguments)
 {
+	if (_bots.size() >= MAX_BOTS_PER_SESSION)
+		return;
+
+	// Each bot can own a large transposition table and worker threads, so the
+	// process-wide budget is shared by all web sessions.
+	if (!_ajax_server->reserve_bot())
+		return;
+
 	// The command may be a bot type ("l3"), optionally followed by a skip
 	// chance ("l3 0.1") and/or focus lists ("friends=2,3 enemies=4").
 	Glib::ustring type = arguments;
@@ -690,9 +764,20 @@ void AjaxServerConn::ajax_addbot(Glib::ustring arguments)
 	if (skip_chance > 1.0)
 		skip_chance = BotDeskilling::legacy_smarts_skip_chance(skip_chance);
 
+	if (skip_chance < 0.0)
+		skip_chance = 0.0;
+	if (skip_chance > 1.0)
+		skip_chance = 1.0;
+
 	BotBase *bot = BotBase::new_bot_of_type(type);
 	if (!bot)
 		bot = BotBase::new_bot_of_type("l3");
+	if (!bot)
+	{
+		_ajax_server->release_bot();
+		return;
+	}
+
 	bot->set_skip_chance(skip_chance);
 	bot->set_friends(friends);
 	bot->set_enemies(enemies);
@@ -713,6 +798,7 @@ void AjaxServerConn::ajax_removebots()
 		bot = _bots.back();
 		_bots.pop_back();
 		bot->leave_game();
+		_ajax_server->release_bot();
 		Glib::signal_timeout().connect(
 			sigc::bind_return(sigc::mem_fun(*bot, &BotBase::dispose), false), 0);
 	}
@@ -721,13 +807,15 @@ void AjaxServerConn::ajax_removebots()
 
 void AjaxServerConn::ajax_undo()
 {
-	_game_client->undo_move();
+	if (_game_client)
+		_game_client->undo_move();
 }
 
 
 void AjaxServerConn::ajax_redo()
 {
-	_game_client->redo_move();
+	if (_game_client)
+		_game_client->redo_move();
 }
 
 
@@ -739,6 +827,7 @@ void AjaxServerConn::bot_disconnected(BotBase *bot)
 		if (*b == bot)
 		{
 			_bots.erase(b);
+			_ajax_server->release_bot();
 
 			// Deleting the bot here would destroy the Net::Conn whose close()
 			// is still on the stack (evt_disconnected is emitted from within

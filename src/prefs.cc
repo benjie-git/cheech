@@ -100,6 +100,20 @@ Glib::ustring Prefs::get_filename()
 }
 
 
+static unsigned int parse_bounded(const Glib::ustring& value,
+								   unsigned int minimum,
+								   unsigned int maximum,
+								   unsigned int fallback)
+{
+	unsigned int parsed = 0;
+	if (!util::from_str(strip_grouping(value), parsed)
+		|| parsed < minimum || parsed > maximum)
+		return fallback;
+
+	return parsed;
+}
+
+
 void Prefs::read(void)
 {
 	Glib::RefPtr<Glib::IOChannel> pfile;
@@ -147,17 +161,17 @@ void Prefs::read(void)
 		if (key == "name")
 			name = value;
 		else if (key == "color")
-			color = util::from_str<unsigned int>(strip_grouping(value));
+			color = parse_bounded(value, 0, 8, color);
 
 		else if (key == "host_port")
-			host_port = util::from_str<unsigned int>(strip_grouping(value));
+			host_port = parse_bounded(value, 1, 65535, host_port);
 		else if (key == "start_cheechweb")
 			start_cheechweb = (value == "yes") ? true : false;
 		else if (key == "cheechweb_port")
-			cheechweb_port = util::from_str<unsigned int>(strip_grouping(value));
+			cheechweb_port = parse_bounded(value, 1, 65535, cheechweb_port);
 
 		else if (key == "num_players")
-			num_players = util::from_str<unsigned int>(strip_grouping(value));
+			num_players = parse_bounded(value, 2, 6, num_players);
 		else if (key == "long_jumps")
 			long_jumps = (value == "yes") ? true : false;
 		else if (key == "hop_others")
@@ -170,7 +184,7 @@ void Prefs::read(void)
 		else if (key == "seat")
 			seats.push_back(value);
 		else if (key == "join_port")
-			join_port = util::from_str<unsigned int>(strip_grouping(value));
+			join_port = parse_bounded(value, 1, 65535, join_port);
 		else if (key == "spectator")
 			spectator = (value == "yes") ? true : false;
 
@@ -185,30 +199,31 @@ void Prefs::read(void)
 				Glib::ustring::size_type open = value.find("(");
 				Glib::ustring::size_type close = value.find(")", open);
 				if (close != Glib::ustring::npos)
-					bot_depth = util::from_str<unsigned int>(
-						value.substr(open + 1, close - open - 1));
+					bot_depth = parse_bounded(
+						value.substr(open + 1, close - open - 1),
+						0, 10, bot_depth);
 			}
 			else
 				bot_type = value;
 		}
 		else if (key == "skill")
 		{
-			skill = util::from_str<unsigned int>(strip_grouping(value));
+			skill = parse_bounded(value, 1, 4, skill);
 			have_skill = true;
 		}
 		else if (key == "bot_level")
 		{
-			legacy_bot_level = util::from_str<unsigned int>(strip_grouping(value));
+			legacy_bot_level = parse_bounded(value, 1, 4, legacy_bot_level);
 			have_bot_level = true;
 		}
 		else if (key == "bot_depth")
-			bot_depth = util::from_str<unsigned int>(strip_grouping(value));
+			bot_depth = parse_bounded(value, 0, 10, bot_depth);
 		else if (key == "move_delay")
-			move_delay = util::from_str<unsigned int>(strip_grouping(value));
+			move_delay = parse_bounded(value, 0, 10000, move_delay);
 		else if (key == "think_delay")
-			think_delay = util::from_str<unsigned int>(strip_grouping(value));
+			think_delay = parse_bounded(value, 0, 10000, think_delay);
 		else if (key == "smarts")
-			legacy_smarts = util::from_str<unsigned int>(strip_grouping(value));
+			legacy_smarts = parse_bounded(value, 0, 100, legacy_smarts);
 		}
 		// A damaged or non-UTF-8 line shouldn't abort the whole app.
 		catch (const Glib::Error&)

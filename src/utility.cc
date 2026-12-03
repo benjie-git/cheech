@@ -22,6 +22,7 @@
  */
 
 #include <glibmm.h>
+#include <glib.h>
 
 #include <config.h>
 #include <iostream>
@@ -152,34 +153,39 @@ int util::hex_decode(char hex)
 }
 
 
-Glib::ustring util::url_decode(Glib::ustring encoded)
+bool util::url_decode(const Glib::ustring& encoded, Glib::ustring& out)
 {
-	Glib::ustring decoded(encoded);
+	const std::string in = encoded.raw();
+	std::string decoded;
+	decoded.reserve(in.size());
 
-	unsigned int encPos, decPos;
-
-	for(encPos = 0, decPos = 0; encoded[encPos]; encPos++, decPos++)
+	for (size_t i = 0; i < in.size(); ++i)
 	{
-		if(encoded[encPos] != '%')
+		if (in[i] == '%')
 		{
-			if(encoded[encPos] == '+')
-				decoded.replace(decPos, 1, 1, ' ');
-		}
-		else
-		{
-			if(encoded.length() > encPos+2)
-			{
-				int d1 = hex_decode(encoded[encPos+1]);
-				int d2 = hex_decode(encoded[encPos+2]);
+			if (i + 2 >= in.size())
+				return false;
 
-				if (d1 >=0 && d2 >= 0)
-				{
-					decoded.replace(decPos, 3, 1, (char)((d1 * 16) + d2));
-					encPos += 2;
-				}
-			}
+			int d1 = hex_decode(in[i + 1]);
+			int d2 = hex_decode(in[i + 2]);
+			if (d1 < 0 || d2 < 0)
+				return false;
+
+			decoded.push_back(static_cast<char>(d1 * 16 + d2));
+			i += 2;
 		}
+		else if (in[i] == '+')
+			decoded.push_back(' ');
+		else
+			decoded.push_back(in[i]);
 	}
 
-	return decoded;
+	if (decoded.find('\0') != std::string::npos)
+		return false;
+
+	if (!g_utf8_validate(decoded.data(), decoded.size(), NULL))
+		return false;
+
+	out = Glib::ustring(decoded);
+	return true;
 }

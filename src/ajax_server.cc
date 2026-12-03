@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <fstream>
 #include <iostream>
+#include <locale>
 #include <random>
 #include <sstream>
 #include <string>
@@ -43,9 +44,27 @@ static unsigned int new_session_id()
 
 
 AjaxServer::AjaxServer()
+	:_num_bots(0)
 {
 	_socket.evt_connection_available.connect(sigc::mem_fun(*this,
 		&AjaxServer::connection_open));
+}
+
+
+bool AjaxServer::reserve_bot()
+{
+	if (_num_bots >= MAX_BOTS_TOTAL)
+		return false;
+
+	++_num_bots;
+	return true;
+}
+
+
+void AjaxServer::release_bot()
+{
+	if (_num_bots > 0)
+		--_num_bots;
 }
 
 
@@ -153,9 +172,20 @@ void AjaxServer::handle_request(Glib::ustring message, Net::Conn *conn)
 
 	Glib::ustring::size_type separator2 = message.find_first_of(" ", separator+1);
 
-	Glib::ustring resource = util::url_decode(
+	Glib::ustring resource;
+	if (!util::url_decode(
 		message.substr(separator+1, (separator2 == Glib::ustring::npos)
-			? Glib::ustring::npos : separator2-separator-1));
+			? Glib::ustring::npos : separator2-separator-1), resource))
+	{
+		(*conn) << "HTTP/1.1 400 Bad Request\r\n"
+		           "Content-Type: text/plain; charset=utf-8\r\n"
+		           "Content-Length: 16\r\n"
+		           "Connection: close\r\n\r\n"
+		           "400 Bad Request\n";
+		Glib::signal_timeout().connect(sigc::bind_return(sigc::mem_fun(
+			*conn, &Net::Conn::close), false), 100);
+		return;
+	}
 
 	separator = resource.find_first_of("?");
 	if (separator == Glib::ustring::npos)
@@ -165,10 +195,9 @@ void AjaxServer::handle_request(Glib::ustring message, Net::Conn *conn)
 
 		Glib::ustring filename = conv_filename(resource);
 
-		// Send the requested file or send error
+		// Send the requested file or send error; FileSender closes the
+		// connection once the response has drained.
 		send_file(filename, conn);
-		Glib::signal_timeout().connect(sigc::bind_return(sigc::mem_fun(
-			*conn, &Net::Conn::close), false), 100);
 	}
 	else
 	{
@@ -233,52 +262,185 @@ Glib::ustring AjaxServer::conv_filename(Glib::ustring f)
 }
 
 
+namespace {
+
+// Sends one file without ever queueing the whole thing.  Each event-loop
+// writable notification releases the next chunk, so a slow reader produces
+// backpressure rather than a 64 KiB overflow.
+class FileSender : public sigc::trackable
+{
+public:
+	FileSender(Net::Conn *conn, const Glib::ustring& path,
+			   const std::string& content_type)
+		: _conn(conn), _file(path.c_str(), std::ios::binary),
+		  _content_type(content_type), _eof(false), _closing(false)
+	{
+	}
+
+	~FileSender()
+	{
+		_ready.disconnect();
+		_closed.disconnect();
+	}
+
+	void start()
+	{
+		if (!_conn)
+		{
+			finish();
+			return;
+		}
+
+		_ready = _conn->evt_write_ready.connect(
+			sigc::mem_fun(*this, &FileSender::pump));
+		_closed = _conn->evt_closed.connect(
+			sigc::mem_fun(*this, &FileSender::connection_closed));
+
+		if (!_file)
+		{
+			write_error();
+			_eof = true;
+			maybe_finish();
+			return;
+		}
+
+		_file.seekg(0, std::ios::end);
+		std::streamoff size = _file.tellg();
+		_file.seekg(0, std::ios::beg);
+
+		if (size < 0)
+		{
+			write_error();
+			_eof = true;
+			maybe_finish();
+			return;
+		}
+
+		std::ostringstream header;
+		header.imbue(std::locale::classic());
+		header << "HTTP/1.1 200 OK\r\n";
+		header << _content_type;
+		header << "Content-Length: " << size << "\r\n";
+		header << "Connection: close\r\n\r\n";
+
+		_conn->write(header.str());
+		pump();
+	}
+
+private:
+	void write_error()
+	{
+		static const std::string error =
+			"HTTP/1.1 404 Not Found\r\n"
+			"Content-Type: text/plain; charset=utf-8\r\n"
+			"Content-Length: 14\r\n"
+			"Connection: close\r\n\r\n"
+			"404 Not Found\n";
+
+		if (_conn)
+			_conn->write(const_cast<gchar *>(error.data()), error.size());
+	}
+
+	void pump()
+	{
+		if (_closing || !_conn)
+			return;
+
+		if (_conn->get_status() != Net::Conn::statConnected)
+		{
+			_conn = NULL;
+			finish();
+			return;
+		}
+
+		char buffer[8192];
+
+		while (_file.good() && _conn->can_accept_write(sizeof(buffer)))
+		{
+			_file.read(buffer, sizeof(buffer));
+			std::streamsize got = _file.gcount();
+			if (got <= 0)
+				break;
+
+			Net::Conn::WriteResult result =
+				_conn->write(buffer, (unsigned long)got);
+
+			if (result == Net::Conn::writeBackpressure)
+			{
+				_file.seekg(-got, std::ios::cur);
+				break;
+			}
+
+			if (result == Net::Conn::writeNotConnected)
+			{
+				_conn = NULL;
+				finish();
+				return;
+			}
+		}
+
+		if (!_file.good())
+			_eof = true;
+
+		maybe_finish();
+	}
+
+	void maybe_finish()
+	{
+		if (_closing || !_eof || !_conn)
+			return;
+
+		if (_conn->has_pending_writes())
+			return;
+
+		finish();
+	}
+
+	void connection_closed()
+	{
+		_conn = NULL;
+		finish();
+	}
+
+	void finish()
+	{
+		if (_closing)
+			return;
+
+		_closing = true;
+		_ready.disconnect();
+		_closed.disconnect();
+
+		Glib::signal_timeout().connect(sigc::bind_return(
+			sigc::mem_fun(*this, &FileSender::dispose), false), 1000);
+	}
+
+	void dispose()
+	{
+		if (_conn && _conn->get_status() == Net::Conn::statConnected)
+			_conn->close();
+
+		delete this;
+	}
+
+	Net::Conn					*_conn;
+	std::ifstream				 _file;
+	std::string					 _content_type;
+	sigc::connection			 _ready;
+	sigc::connection			 _closed;
+	bool						 _eof;
+	bool						 _closing;
+};
+
+} // anonymous namespace
+
+
 void AjaxServer::send_file(Glib::ustring f, Net::Conn *conn)
 {
-	auto write_text = [conn](const std::string &text) {
-		if (!text.empty())
-			conn->write(const_cast<gchar *>(text.data()), text.size());
-	};
-
-	std::ifstream file(f.c_str(), std::ios::binary);
-	if (!file)
-	{
-		write_text("HTTP/1.1 404 Not Found\r\n"
-			"Content-Type: text/plain; charset=utf-8\r\n"
-			"Content-Length: 14\r\n"
-			"Connection: close\r\n\r\n"
-			"404 Not Found\n");
-		return;
-	}
-
-	file.seekg(0, std::ios::end);
-	std::streamoff size = file.tellg();
-	file.seekg(0, std::ios::beg);
-	if (size < 0)
-	{
-		write_text("HTTP/1.1 404 Not Found\r\n"
-			"Content-Type: text/plain; charset=utf-8\r\n"
-			"Content-Length: 14\r\n"
-			"Connection: close\r\n\r\n"
-			"404 Not Found\n");
-		return;
-	}
-
-	std::ostringstream header;
-	header << "HTTP/1.1 200 OK\r\n";
-	header << content_type_header(f);
-	header << "Content-Length: " << size << "\r\n";
-	header << "Connection: close\r\n\r\n";
-	write_text(header.str());
-
-	char buffer[8192];
-	while (file.good())
-	{
-		file.read(buffer, sizeof(buffer));
-		std::streamsize got = file.gcount();
-		if (got > 0)
-			conn->write(buffer, (unsigned long)got);
-	}
+	// The FileSender closes the connection after the response has actually
+	// drained; it owns the file handle and the connection callbacks.
+	FileSender *sender = new FileSender(conn, f, content_type_header(f));
+	sender->start();
 }
 
 
@@ -347,7 +509,12 @@ void AjaxServer::handle_ajax_message(Glib::ustring message, Net::Conn *conn)
 	}
 	else
 	{
-		id = util::from_str<unsigned int>(message.substr(0, seperator));
+		if (!util::from_str(message.substr(0, seperator), id))
+		{
+			Glib::signal_timeout().connect(sigc::bind_return(sigc::mem_fun(
+				*(conn), &Net::Conn::close), false), 100);
+			return;
+		}
 		command = message.substr(seperator+1, message.length()-seperator-1);
 		util::trim(command);
 	}

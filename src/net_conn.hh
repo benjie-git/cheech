@@ -42,6 +42,7 @@ class Net::Conn : public sigc::trackable
 		enum Error { errAddressLookup, errNoTCPConnection, errConnectionBroken,
 					 errNoConnection, errIO };
 		enum Status { statIdle, statConnecting, statConnected };
+		enum WriteResult { writeOk, writeBackpressure, writeNotConnected };
 		
 		const static unsigned int DEFAULT_PACKET_SIZE = 1024;
 	
@@ -78,9 +79,18 @@ class Net::Conn : public sigc::trackable
 		sigc::signal<void(Glib::ustring)>	evt_data_available;
 		sigc::signal<void()>					evt_closed;
 		sigc::signal<void(Error)>			evt_error;   
+		// Emitted whenever the write queue becomes empty.  File transfers
+		// use this to pace the next chunk without filling the queue.
+		sigc::signal<void()>					evt_write_ready;
 	
 		Conn& operator<<(const Glib::ustring& data);
-		Conn& write(gchar *data, unsigned long count);
+		// Queue data without closing on overflow.  The caller decides whether
+		// to retry, drop the message, or close the connection.
+		WriteResult write(const Glib::ustring& data);
+		WriteResult write(gchar *data, unsigned long count);
+		bool is_write_blocked() const;
+		bool has_pending_writes() const;
+		bool can_accept_write(unsigned long count) const;
 	
 	protected:
 		virtual void do_read();
@@ -92,6 +102,8 @@ class Net::Conn : public sigc::trackable
 		void on_connect_finished(Glib::RefPtr<Gio::AsyncResult>& result);
 		void on_read_finished(Glib::RefPtr<Gio::AsyncResult>& result);
 		void on_write_finished(Glib::RefPtr<Gio::AsyncResult>& result);
+		bool on_write_timeout();
+		void check_write_queue();
 
 		Glib::RefPtr<Gio::SocketClient>			_client;
 		Glib::RefPtr<Gio::SocketConnection>		_connection;
@@ -106,6 +118,8 @@ class Net::Conn : public sigc::trackable
 		std::string					_write_pending;
 		std::string					_write_active;
 		bool						_writing;
+		bool						_write_blocked;
+		sigc::connection			_write_timeout;
 };
 
 

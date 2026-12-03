@@ -11,15 +11,15 @@
 #ifndef CHEECH_COMPAT_CONFIG_H
 #define CHEECH_COMPAT_CONFIG_H
 
+#define VERSION          "1.5"
 #define PACKAGE          "cheech"
 #define PACKAGE_NAME     "cheech"
-#define PACKAGE_VERSION  "1.4"
-#define PACKAGE_STRING   "cheech v1.4"
+#define PACKAGE_VERSION  VERSION
+#define PACKAGE_STRING   "cheech v" VERSION
 #define PACKAGE_TARNAME  "cheech"
 #define PACKAGE_BUGREPORT "https://github.com/benjie-git/cheech"
 #define PACKAGE_URL      "https://github.com/benjie-git/cheech"
 #define GETTEXT_PACKAGE  "cheech"
-#define VERSION          "1.4"
 
 #define CHEECH_IOS 1
 

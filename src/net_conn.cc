@@ -22,6 +22,11 @@
 using namespace std;
 
 
+// How long a connection may keep a full write queue before it is closed.
+// This is a policy timeout, separate from the write queue size limit.
+static const unsigned int WRITE_STALL_TIMEOUT = 30;
+
+
 static bool
 is_line_terminator(char c)
 {
@@ -72,6 +77,7 @@ Net::Conn::Conn()
 	_port = 0;
 	_local = false;
 	_writing = false;
+	_write_blocked = false;
 }
 
 
@@ -87,6 +93,7 @@ Net::Conn::Conn(const Glib::RefPtr<Gio::SocketConnection>& connection)
 	_port = 0;
 	_local = false;
 	_writing = false;
+	_write_blocked = false;
 
 	adopt(connection);
 	_status = statConnected;
@@ -263,7 +270,9 @@ Net::Conn::close()
 	_output.reset();
 	_client.reset();
 
+	_write_timeout.disconnect();
 	_writing = false;
+	_write_blocked = false;
 	_read_buffer.clear();
 	_write_active.clear();
 	_write_pending.clear();
@@ -371,7 +380,17 @@ Net::Conn::handle_data()
 		if (_status != statConnected)
 			return;
 
-		evt_data_available(lines[i]);
+		// Glib::ustring assumes valid UTF-8.  Reject invalid bytes before
+		// they reach the game or web protocol handlers (and never log the
+		// payload itself).
+		if (!g_utf8_validate(lines[i].data(), lines[i].size(), NULL))
+		{
+			evt_error(errIO);
+			close();
+			return;
+		}
+
+		evt_data_available(Glib::ustring(lines[i]));
 		_read_count++;
 	}
 }
@@ -380,35 +399,81 @@ Net::Conn::handle_data()
 Net::Conn&
 Net::Conn::operator<<(const Glib::ustring &data)
 {
-	if (_status == statConnected)
-	{
-		// A peer that stops reading its socket must not be able to make us
-		// buffer data without limit.
-		if (_write_pending.size() + data.length() > MAX_BUFFER_SIZE)
-		{
-			evt_error(errIO);
-			close();
-			return *this;
-		}
-
-		_write_pending.append(data.c_str(), data.length());
-		flush();
-	}
-
+	write(data);
 	return *this;
 }
 
 
-Net::Conn&
+Net::Conn::WriteResult
+Net::Conn::write(const Glib::ustring& data)
+{
+	return write(const_cast<gchar *>(data.c_str()), data.length());
+}
+
+
+Net::Conn::WriteResult
 Net::Conn::write(gchar *data, unsigned long count)
 {
-	if (_status == statConnected)
+	if (_status != statConnected)
+		return writeNotConnected;
+
+	if (_write_blocked)
+		return writeBackpressure;
+
+	// A peer that stops reading its socket must not be able to make us
+	// buffer data without limit.  Treat this as backpressure: the owner of
+	// the connection decides whether to retry, drop data, or disconnect.
+	const unsigned long queued = static_cast<unsigned long>(
+		_write_active.size() + _write_pending.size());
+	if (queued > MAX_BUFFER_SIZE || count > MAX_BUFFER_SIZE - queued)
 	{
-		_write_pending.append(data, count);
-		flush();
+		_write_blocked = true;
+		_write_timeout.disconnect();
+		_write_timeout = Glib::signal_timeout().connect(
+			sigc::mem_fun(*this, &Net::Conn::on_write_timeout),
+			WRITE_STALL_TIMEOUT * 1000);
+		return writeBackpressure;
 	}
 
-	return *this;
+	_write_pending.append(data, count);
+	flush();
+	return writeOk;
+}
+
+
+bool
+Net::Conn::is_write_blocked() const
+{
+	return _write_blocked;
+}
+
+
+bool
+Net::Conn::has_pending_writes() const
+{
+	return _writing || !_write_active.empty() || !_write_pending.empty();
+}
+
+
+bool
+Net::Conn::can_accept_write(unsigned long count) const
+{
+	const unsigned long queued = static_cast<unsigned long>(
+		_write_active.size() + _write_pending.size());
+
+	return _status == statConnected && !_write_blocked &&
+		queued <= MAX_BUFFER_SIZE &&
+		count <= MAX_BUFFER_SIZE - queued;
+}
+
+
+bool
+Net::Conn::on_write_timeout()
+{
+	if (_write_blocked && _status == statConnected)
+		close();
+
+	return false;
 }
 
 
@@ -465,4 +530,23 @@ Net::Conn::on_write_finished(Glib::RefPtr<Gio::AsyncResult>& result)
 
 	_write_active.clear();
 	flush();
+	check_write_queue();
+}
+
+
+void
+Net::Conn::check_write_queue()
+{
+	if (_writing || !_write_active.empty() || !_write_pending.empty())
+		return;
+
+	if (_write_blocked)
+	{
+		_write_blocked = false;
+		_write_timeout.disconnect();
+	}
+
+	// Always notify now that the queue is empty: file transfers use this to
+	// pace the next chunk instead of filling the buffer in one loop.
+	evt_write_ready();
 }

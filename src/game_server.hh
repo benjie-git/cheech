@@ -46,11 +46,13 @@ private:
 			bool			spectator;
 			unsigned int	id;
 			bool			wants_player_ids;
+			bool			host;
 
 			Player(Net::Conn *socket_ = NULL, Glib::ustring name_ = "",
 				   unsigned int color_ = 0, Glib::ustring location_ = "",
 				   unsigned int heartbeat_ = 0, bool spectator = false,
-				   unsigned int id_ = 0, bool wants_player_ids_ = false);
+				   unsigned int id_ = 0, bool wants_player_ids_ = false,
+				   bool host_ = false);
 	};
 
 	struct UndoEntry
@@ -73,6 +75,8 @@ private:
 private:
 	const static int HEARTBEAT_TIME = 5;
 	const static int TIMEOUT_HEARTBEAT = 6;
+	const static unsigned int MAX_SPECTATORS = 32;
+	const static unsigned int MAX_NAME_LENGTH = 64;
 
 private:
 	Net::Server			_socket;
@@ -136,7 +140,9 @@ private:
 	void heartbeat_players();
 	void prepare_player(Net::Conn* socket);
 	void attempt_set_player_name(Player *player, Glib::ustring name);
-	void attempt_set_player_color(Player *player, unsigned int color);
+	void attempt_set_player_color(Player *player, int color);
+	void promote_host_if_needed();
+	void recount_connected_players();
 
 	void game_turn(unsigned int posn);
 	void move_increment();

@@ -56,7 +56,7 @@ using namespace Net;
 GameServer::Player::Player(Conn *socket_, Glib::ustring name_,
 	unsigned int color_, Glib::ustring location_,
 	unsigned int heartbeat_, bool spectator_, unsigned int id_,
-	bool wants_player_ids_)
+	bool wants_player_ids_, bool host_)
 	:socket(socket_),
 	 name(name_),
 	 color(color_),
@@ -64,7 +64,8 @@ GameServer::Player::Player(Conn *socket_, Glib::ustring name_,
 	 heartbeat(heartbeat_),
 	 spectator(spectator_),
 	 id(id_),
-	 wants_player_ids(wants_player_ids_)
+	 wants_player_ids(wants_player_ids_),
+	 host(host_)
 {
 }
 
@@ -254,6 +255,7 @@ void GameServer::restart_game()
 	_undo_stack.clear();
 	_redo_stack.clear();
 	_move_count = 1;
+	recount_connected_players();
 
 	Glib::ustring message = "Starting a new game for " +
 		util::to_str(_board->get_num_players()) + " player(s) ...";
@@ -308,6 +310,7 @@ void GameServer::end_game()
 			c->close();
 	}
 	_spectators.clear();
+	_num_connected_players = 0;
 }
 
 
@@ -343,9 +346,17 @@ bool GameServer::load_state(const Glib::ustring& state)
 		std::string key;
 		in >> key;
 		if (key == "turn")
-			in >> _current_player;
+		{
+			unsigned int turn = 0;
+			if (in >> turn && turn <= 6)
+				_current_player = turn;
+		}
 		else if (key == "moves")
-			in >> _move_count;
+		{
+			unsigned int moves = 0;
+			if (in >> moves && moves > 0)
+				_move_count = moves;
+		}
 		else if (key == "pegs")
 		{
 			for (unsigned int i = 0; i < GameBoard::SIZE; i++)
@@ -436,7 +447,8 @@ void GameServer::kick_player(unsigned int posn)
 		evt_message(message);
 		*this << "CLIENT_MESSAGE " + message + "\n";
 
-		_players[posn].socket->close();
+		Net::Conn *kicked = _players[posn].socket;
+		kicked->close();
 	}
 	else if (posn >= 7 && posn <= _spectators.size()+6 &&
 		_spectators[posn-7].socket != NULL)
@@ -446,7 +458,8 @@ void GameServer::kick_player(unsigned int posn)
 		evt_message(message);
 		*this << "CLIENT_MESSAGE " + message + "\n";
 
-		_spectators[posn-7].socket->close();
+		Net::Conn *kicked = _spectators[posn-7].socket;
+		kicked->close();
 	}
 	else
 	{
@@ -459,13 +472,24 @@ void GameServer::kick_player(unsigned int posn)
 
 GameServer& GameServer::operator<<(const Glib::ustring& text)
 {
+	std::vector<Conn*> stalled;
+
 	for (unsigned int i = 1; i <= 6; i++)
-		if (_players[i].socket != 0)
-			*_players[i].socket << text;
+		if (_players[i].socket != 0 &&
+			_players[i].socket->write(text) == Conn::writeBackpressure)
+				stalled.push_back(_players[i].socket);
 
 	for (unsigned int i = 0; i < _spectators.size(); i++)
-		if (_spectators[i].socket != 0)
-			*_spectators[i].socket << text;
+		if (_spectators[i].socket != 0 &&
+			_spectators[i].socket->write(text) == Conn::writeBackpressure)
+				stalled.push_back(_spectators[i].socket);
+
+	// Disconnect slow clients explicitly at the owner level, after the
+	// broadcast loop.  The transport never closes a connection as a side
+	// effect of a write, so this cannot reenter the write path.
+	for (unsigned int i = 0; i < stalled.size(); i++)
+		if (stalled[i]->get_status() == Conn::statConnected)
+			stalled[i]->close();
 
 	return *this;
 }
@@ -483,9 +507,10 @@ void GameServer::heartbeat_players()
 			if (_players[i].socket->is_local())
 				continue;
 #endif
+			Net::Conn *timed_out = _players[i].socket;
 			*this << "CLIENT_MESSAGE " + _players[i].name +
 				" (#" + util::to_str(i) + ") has timed out.\n";
-			_players[i].socket->close();
+			timed_out->close();
 			_players[i].socket = NULL;
 		}
 
@@ -544,14 +569,22 @@ void GameServer::attempt_set_player_name(Player *player, Glib::ustring name)
 }
 
 
-void GameServer::attempt_set_player_color(Player *player, unsigned int color)
+void GameServer::attempt_set_player_color(Player *player, int color)
 {
 	if (!player || !player->socket)
 		return;
 
+	if (color < 0 || color > 8)
+	{
+		*(player->socket) << "CLIENT_MESSAGE Invalid color.\n";
+		player->color = 0;
+		return;
+	}
+
 	for (unsigned int i = 1; i <= 6; i++)
 		if (_players[i].socket && &_players[i] != player &&
-			_players[i].color != 0 && _players[i].color == color)
+			_players[i].color != 0 &&
+			static_cast<int>(_players[i].color) == color)
 		{
 			*(player->socket) << "PLAYER_CHOOSE_COLOR "
 				+ util::to_str(_players[i].color)
@@ -560,7 +593,22 @@ void GameServer::attempt_set_player_color(Player *player, unsigned int color)
 			return;
 		}
 
-	player->color = static_cast<int>(color);
+	player->color = color;
+}
+
+
+void GameServer::promote_host_if_needed()
+{
+	for (unsigned int i = 1; i < _players.size(); ++i)
+		if (_players[i].socket && !_players[i].spectator && _players[i].host)
+			return;
+
+	for (unsigned int i = 1; i < _players.size(); ++i)
+		if (_players[i].socket && !_players[i].spectator)
+		{
+			_players[i].host = true;
+			return;
+		}
 }
 
 
@@ -689,57 +737,88 @@ void GameServer::add_client(Conn* socket)
 }
 
 
+void GameServer::recount_connected_players()
+{
+	_num_connected_players = 0;
+
+	for (unsigned int i = 1; i <= 6; i++)
+		if (_players[i].socket != NULL)
+			++_num_connected_players;
+}
+
+
 void GameServer::remove_client(Conn* socket)
 {
 	// Never delete the socket here directly: close() emits evt_closed
 	// synchronously, so this handler may be running from inside the very
 	// Conn being removed.  Always free it on a later main-loop iteration.
-	Player *sad_player = get_client_player(socket);
+	Player *first = get_client_player(socket);
 
-	if (!sad_player)
+	if (!first)
 	{
 		// An anonymous connection that never registered.
 		socket->delete_later();
 		return;
 	}
 
-	if (sad_player->spectator)
+	// Copy these before erasing entries: `first` may become invalid.
+	Glib::ustring name = first->name;
+	Glib::ustring location = first->location;
+	unsigned int removed_players = 0;
+	unsigned int removed_spectators = 0;
+
+	// Remove every matching entry, not just the first.  Duplicate
+	// registrations must never leave a table entry pointing at a Conn that
+	// is about to be freed.
+	for (unsigned int i = 1; i <= 6; ++i)
 	{
-		sad_player->socket = NULL;
-		socket->delete_later();
+		if (_players[i].socket != socket)
+			continue;
 
-		Glib::ustring message = "Spectator " + sad_player->name + " from "
-			+ sad_player->location + " has disconnected.";
-		evt_message(message);
-		*this << "CLIENT_MESSAGE " + message + "\n";
+		Glib::ustring player_name = _players[i].name;
+		Glib::ustring player_location = _players[i].location;
+		_players[i].socket = NULL;
 
-		for (std::vector<Player>::iterator pl = _spectators.begin();
-			pl < _spectators.end(); pl++)
-				if (&(*pl) == sad_player)
-				{
-					_spectators.erase(pl);
-					break;
-				}
-	}
-	else
-	{
-		unsigned int posn = get_client_posn(socket);
+		*this << "PLAYER_REMOVE " + util::to_str(i) + "\n";
 
-		sad_player->socket = NULL;
-		socket->delete_later();
-
-		Glib::ustring message = "Player " + sad_player->name
-			+ " (#" + util::to_str(posn) + ") from " + sad_player->location
+		Glib::ustring message = "Player " + player_name + " (#"
+			+ util::to_str(i) + ") from " + player_location
 			+ " has disconnected.";
 		evt_message(message);
 		*this << "CLIENT_MESSAGE " + message + "\n";
-		*this << "PLAYER_REMOVE " + util::to_str(posn) + "\n";
-
-		_num_connected_players--;
-
-		if (_num_connected_players == 0 && _board->game_finished())
-			restart_game();
+		++removed_players;
 	}
+
+	for (std::vector<Player>::iterator it = _spectators.begin();
+		it != _spectators.end(); )
+	{
+		if (it->socket == socket)
+		{
+			it = _spectators.erase(it);
+			++removed_spectators;
+		}
+		else
+			++it;
+	}
+
+	socket->delete_later();
+
+	if (removed_spectators > 0)
+	{
+		Glib::ustring message = "Spectator " + name + " from " + location
+			+ " has disconnected.";
+		evt_message(message);
+		*this << "CLIENT_MESSAGE " + message + "\n";
+	}
+
+	if (removed_players > 0)
+		recount_connected_players();
+
+	// If the host left, promote the next connected human player.
+	promote_host_if_needed();
+
+	if (_num_connected_players == 0 && _board->game_finished())
+		restart_game();
 
 	game_turn(_current_player);
 }
@@ -769,6 +848,18 @@ void GameServer::read_client(Glib::ustring message, Conn* socket)
 	if (command != "PLAYER_ADD" && command != "SPECTATOR_ADD"
 		&& get_client_player(socket) == NULL)
 			return;
+
+	// A connection may register only once.  Without this guard a client can
+	// install the same Conn in several slots, which used to leave dangling
+	// table entries after a disconnect.
+	if ((command == "PLAYER_ADD" || command == "SPECTATOR_ADD")
+		&& get_client_player(socket) != NULL)
+	{
+		*socket << "CLIENT_MESSAGE Already registered on this connection.\n";
+		Glib::signal_timeout().connect(sigc::bind_return(sigc::mem_fun(*socket,
+			&Conn::close), false), 100);
+		return;
+	}
 
 	if (command == "PLAYER_ADD")
 		command_PLAYER_ADD(socket, arguments);
@@ -828,7 +919,7 @@ void GameServer::error_client(Conn::Error error, Conn* socket)
 void GameServer::command_PLAYER_ADD(Conn *socket,
 									const Glib::ustring& arguments)
 {
-	if (_num_connected_players == _num_players)
+	if (_num_connected_players >= _num_players)
 	{
 		*socket << "CLIENT_MESSAGE "
 			<< "Sorry, this Chinese Checkers game is full.\n";
@@ -852,6 +943,8 @@ void GameServer::command_PLAYER_ADD(Conn *socket,
 
 	Glib::ustring player_name(name);
 	util::trim(player_name);
+	if (player_name.length() > MAX_NAME_LENGTH)
+		player_name = player_name.substr(0, MAX_NAME_LENGTH);
 
 	unsigned int posn = get_client_posn_from_name(player_name);
 	// if no player by that name, or that player is already connected,
@@ -875,9 +968,12 @@ void GameServer::command_PLAYER_ADD(Conn *socket,
 							 ++_next_player_id);
 	_num_connected_players++;
 
-	attempt_set_player_name(&_players[posn], player_name);
+	if (!player_name.empty())
+		attempt_set_player_name(&_players[posn], player_name);
 
 	attempt_set_player_color(&_players[posn], color);
+
+	promote_host_if_needed();
 
 	prepare_player(socket);
 
@@ -900,7 +996,20 @@ void GameServer::command_PLAYER_ADD(Conn *socket,
 void GameServer::command_SPECTATOR_ADD(Conn *socket,
 									   const Glib::ustring& arguments)
 {
+	if (_spectators.size() >= MAX_SPECTATORS)
+	{
+		*socket << "CLIENT_MESSAGE Sorry, the spectator limit has been reached.\n";
+		Glib::signal_timeout().connect(sigc::bind_return(sigc::mem_fun(*socket,
+			&Conn::close), false), 100);
+		return;
+	}
+
 	Glib::ustring name = arguments;
+	util::trim(name);
+	if (name.length() > MAX_NAME_LENGTH)
+		name = name.substr(0, MAX_NAME_LENGTH);
+	if (name.empty())
+		name = "Spectator";
 
 	_spectators.push_back(Player(socket, name, 0, socket->get_host_name(),
 						  _heartbeat, true));
@@ -966,14 +1075,23 @@ void GameServer::command_SERVER_SYNC(Conn *socket,
 void GameServer::command_SERVER_HEARTBEAT(Conn *socket,
 										  const Glib::ustring& arguments)
 {
-	get_client_player(socket)->heartbeat =
-		util::from_str<unsigned int>(arguments);
+	Player *player = get_client_player(socket);
+	unsigned int heartbeat = 0;
+
+	if (!player || !util::from_str(arguments, heartbeat))
+		return;
+
+	player->heartbeat = heartbeat;
 }
 
 
 void GameServer::command_CLIENT_HEARTBEAT(Conn *socket,
 										  const Glib::ustring& arguments)
 {
+	// Do not relay unbounded client data back to the sender.
+	if (arguments.length() > 128)
+		return;
+
 	*socket << "CLIENT_HEARTBEAT " + arguments + "\n";
 }
 
@@ -987,8 +1105,8 @@ void GameServer::command_PLAYER_NAME(Conn *socket,
 		return;
 
 	Glib::ustring name = arguments;
-	if (name.length() > 64)
-		name = name.substr(0, 64);
+	if (name.length() > MAX_NAME_LENGTH)
+		name = name.substr(0, MAX_NAME_LENGTH);
 
 	attempt_set_player_name(player, name);
 
@@ -1006,7 +1124,12 @@ void GameServer::command_PLAYER_COLOR(Conn *socket,
 	if (!player || player->spectator)
 		return;
 
-	int color = util::from_str<int>(arguments);
+	int color = 0;
+	if (!util::from_str(arguments, color))
+	{
+		*socket << "CLIENT_MESSAGE Invalid color.\n";
+		return;
+	}
 
 	attempt_set_player_color(player, color);
 
@@ -1144,6 +1267,11 @@ void GameServer::command_GAME_MAKEMOVE(Conn *socket,
 void GameServer::command_GAME_UNDOMOVE(Conn *socket,
 										const Glib::ustring& arguments)
 {
+	Player *player = get_client_player(socket);
+
+	if (!player || player->spectator)
+		return;
+
 	if (_undo_stack.empty())
 		return;
 
@@ -1155,7 +1283,6 @@ void GameServer::command_GAME_UNDOMOVE(Conn *socket,
 		// which also rolls back any computer/remote replies made since.  This
 		// means one Undo restores the position just before that player's move
 		// instead of only reversing the most recent (possibly automated) move.
-		// Spectators have no player number, so they just undo a single move.
 		while (!_undo_stack.empty())
 		{
 			UndoEntry entry = _undo_stack.back();
@@ -1185,6 +1312,11 @@ void GameServer::command_GAME_UNDOMOVE(Conn *socket,
 void GameServer::command_GAME_REDOMOVE(Conn *socket,
 										const Glib::ustring& arguments)
 {
+	Player *player = get_client_player(socket);
+
+	if (!player || player->spectator)
+		return;
+
 	if (_redo_stack.empty())
 		return;
 
@@ -1216,7 +1348,7 @@ void GameServer::command_GAME_RESTART(Conn *socket,
 {
 	Player *player = get_client_player(socket);
 
-	if (!player || player->spectator)
+	if (!player || player->spectator || !player->host)
 		return;
 
 	restart_game();
@@ -1228,7 +1360,7 @@ void GameServer::command_GAME_ROTATE(Conn *socket,
 {
 	Player *player = get_client_player(socket);
 
-	if (!player || player->spectator)
+	if (!player || player->spectator || !player->host)
 		return;
 
 	rotate_players();
@@ -1240,7 +1372,7 @@ void GameServer::command_GAME_SHUFFLE(Conn *socket,
 {
 	Player *player = get_client_player(socket);
 
-	if (!player || player->spectator)
+	if (!player || player->spectator || !player->host)
 		return;
 
 	shuffle_players();
@@ -1252,7 +1384,7 @@ void GameServer::command_GAME_RECONFIG(Conn *socket,
 {
 	Player *player = get_client_player(socket);
 
-	if (!player || player->spectator)
+	if (!player || player->spectator || !player->host)
 		return;
 
 	istringstream argStream(std::string(arguments.c_str()));
@@ -1268,6 +1400,15 @@ void GameServer::command_GAME_RECONFIG(Conn *socket,
 	if (num_players < 1 || num_players > 6)
 	{
 		*socket << "CLIENT_MESSAGE Invalid player count.\n";
+		return;
+	}
+
+	// Shrinking below the number of connected players would leave players
+	// outside the reconfigured board with no valid seat.
+	recount_connected_players();
+	if (num_players < _num_connected_players)
+	{
+		*socket << "CLIENT_MESSAGE Too many players are connected.\n";
 		return;
 	}
 

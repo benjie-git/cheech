@@ -18,6 +18,7 @@ using namespace std;
 
 Net::Server::Server() 
 	:_buffered(false)
+	,_num_connections(0)
 {
 }
 
@@ -84,6 +85,24 @@ Net::Server::on_incoming(const Glib::RefPtr<Gio::SocketConnection>& connection,
 	else
 		client_conn = new Conn(connection);
 
+	if (_num_connections >= MAX_CONNECTIONS)
+	{
+		delete client_conn;
+		return true;
+	}
+
+	++_num_connections;
+	client_conn->evt_closed.connect(sigc::mem_fun(*this,
+		&Net::Server::on_connection_closed));
+
 	evt_connection_available(client_conn);
 	return true;
+}
+
+
+void
+Net::Server::on_connection_closed()
+{
+	if (_num_connections > 0)
+		--_num_connections;
 }

@@ -38,12 +38,16 @@ public:
 	bool ready() const;
 	void close();
 
+	const static unsigned int MAX_CONNECTIONS = 128;
+
 private:
 	bool on_incoming(const Glib::RefPtr<Gio::SocketConnection>& connection,
 					const Glib::RefPtr<Glib::Object>& source_object);
+	void on_connection_closed();
 
 	Glib::RefPtr<Gio::SocketService>		_service;
 	bool			_buffered;
+	unsigned int	_num_connections;
 };
 
 #endif   // #ifndef INCL_NET_SERVER_HH

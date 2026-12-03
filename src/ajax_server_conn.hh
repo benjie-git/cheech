@@ -35,9 +35,11 @@ public:
 	void close_conn();
 	void on_connection_closed(Net::Conn *conn);
 	void ajax_push_one_msg_to_client();
+	void schedule_overflow_disconnect();
 	bool ping_client();
 	unsigned int get_id();
 	Glib::ustring get_client_hostname();
+	bool ajax_join(Glib::ustring hostname, unsigned int port, bool spectator);
 
 	// Handle messages from GameClient to Ajax Frontend
 	void on_message(Glib::ustring message);
@@ -90,8 +92,10 @@ private:
 	Glib::ustring				_client_hostname;
 	sigc::connection			_timeout;
 	sigc::connection			_disconnect;
+	sigc::connection			_join;
 	unsigned int				_timeout_counter;
 	bool						_disconnecting;
+	bool						_disconnect_scheduled;
 	std::queue<Glib::ustring>	_pending_cmds;
 	std::vector<BotBase*>		_bots;
 	MoveList					_move_list;

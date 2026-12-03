@@ -40,6 +40,12 @@ public:
 	void on_client_disconnect(AjaxServerConn *client);
 	void schedule_client_sweep();
 
+	// Process-wide bot budget shared by every web session.
+	bool reserve_bot();
+	void release_bot();
+
+	const static unsigned int MAX_BOTS_TOTAL = 12;
+
 private:
 	void connection_open(Net::Conn* socket);
 	void connection_closed(Net::Conn* socket);
@@ -62,6 +68,7 @@ private:
 	unsigned int						_cheechd_port;
 	Net::Server						_socket;
 	std::list<AjaxServerConn>			_clients;
+	unsigned int						_num_bots;
 };
 
 #endif   // #ifndef INCL_AJAX_SERVER_HH

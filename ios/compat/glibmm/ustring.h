@@ -60,6 +60,11 @@ public:
 			c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
 		return result;
 	}
+
+	std::string raw() const
+	{
+		return *this;
+	}
 };
 
 } // namespace Glib
